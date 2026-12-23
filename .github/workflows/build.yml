@@ -1,0 +1,56 @@
+name: Build ESP32-C3 Radar BIN
+
+on:
+  push:
+    paths:
+      - 'radar_c3/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          echo "$PWD/bin" >> $GITHUB_PATH
+
+      - name: Configure Arduino CLI
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.17
+          arduino-cli lib install LovyanGFX
+
+      - name: Compile radar_c3
+        run: |
+          mkdir -p build
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32c3 \
+            --output-dir build \
+            radar_c3
+
+      - name: Merge single BIN for 0x0 flash
+        run: |
+          ls -la build
+          python3 -m pip install --upgrade esptool
+          python3 -m esptool --chip esp32c3 merge_bin \
+            -o build/radar_c3_merged.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
+            0x0    build/radar_c3.ino.bootloader.bin \
+            0x8000 build/radar_c3.ino.partitions.bin \
+            0x10000 build/radar_c3.ino.bin
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar_c3_bin
+          path: |
+            build/radar_c3_merged.bin
+            build/radar_c3.ino.bin
