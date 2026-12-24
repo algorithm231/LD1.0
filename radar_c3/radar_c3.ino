@@ -17,7 +17,7 @@
 #define PIN_BLK 3
 
 // 运动触发阈值，可按现场调
-#define SCORE_TRIGGER 12.0f
+#define SCORE_TRIGGER 4.5
 // 长方形胖宽度比例
 #define BOX_W_RATIO 0.46f
 // 长方形高度比例
