@@ -19,9 +19,9 @@
 // 运动触发阈值，可按现场调
 #define SCORE_TRIGGER 4.5
 // 长方形胖宽度比例
-#define BOX_W_RATIO 0.46f
+#define BOX_W_RATIO 0.85
 // 长方形高度比例
-#define BOX_H_RATIO 0.72f
+#define BOX_H_RATIO 1
 // ============================================
 
 class LGFX : public lgfx::LGFX_Device {
