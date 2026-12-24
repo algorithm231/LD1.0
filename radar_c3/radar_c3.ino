@@ -8,7 +8,7 @@
 #define WIFI_SSID "602"
 #define WIFI_PASS "13870961620"
 
-// 你的 SPI 屏引脚
+// 屏幕引脚
 #define PIN_SCL 4
 #define PIN_SDA 6
 #define PIN_RES 5
@@ -16,27 +16,34 @@
 #define PIN_CS  10
 #define PIN_BLK 3
 
-// 运动触发阈值，可按现场调
-#define SCORE_TRIGGER 4.5
-// 长方形胖宽度比例
-#define BOX_W_RATIO 0.52f
-// 长方形高度比例
-#define BOX_H_RATIO 0.83f
+// 总运动触发阈值（可先降到 4~6 方便测试）
+#define SCORE_TRIGGER   4.5f
+// 单个子载波桶触发阈值
+#define BUCKET_TRIGGER  1.8f
+
+// 胖竖长方形比例
+#define BOX_W_RATIO 0.56f
+#define BOX_H_RATIO 0.72f
+
+// 最多同时显示的点
+#define MAX_POINTS 16
+// 点余晖保留时间（毫秒）
+#define POINT_TTL_MS 2200
 // ============================================
 
 class LGFX : public lgfx::LGFX_Device {
-  lgfx::Panel_ST7789 _panel; // 若为 ILI9341 改 Panel_ILI9341
+  lgfx::Panel_ST7789 _panel; // 若是 ILI9341 改 Panel_ILI9341
   lgfx::Bus_SPI _bus;
 
 public:
   LGFX() {
     auto bus_cfg = _bus.config();
-    bus_cfg.spi_host   = SPI2_HOST;
-    bus_cfg.spi_mode   = 0;
-    bus_cfg.freq_write = 40000000;
-    bus_cfg.freq_read  = 16000000;
-    bus_cfg.spi_3wire  = true;
-    bus_cfg.use_lock   = true;
+    bus_cfg.spi_host    = SPI2_HOST;
+    bus_cfg.spi_mode    = 0;
+    bus_cfg.freq_write  = 40000000;
+    bus_cfg.freq_read   = 16000000;
+    bus_cfg.spi_3wire   = true;
+    bus_cfg.use_lock    = true;
     bus_cfg.dma_channel = 1;
     bus_cfg.pin_sclk = PIN_SCL;
     bus_cfg.pin_mosi = PIN_SDA;
@@ -48,7 +55,7 @@ public:
     auto pcfg = _panel.config();
     pcfg.pin_cs       = PIN_CS;
     pcfg.pin_rst      = PIN_RES;
-    pcfg.panel_width  = 240;  // 若是 240x320 竖屏改 height=320
+    pcfg.panel_width  = 240;
     pcfg.panel_height = 240;
     pcfg.offset_x     = 0;
     pcfg.offset_y     = 0;
@@ -62,34 +69,57 @@ public:
 LGFX tft;
 WiFiUDP udp;
 
-// ================= CSI 状态 =================
+// ================= CSI 共享状态 =================
 static portMUX_TYPE csiMux = portMUX_INITIALIZER_UNLOCKED;
 
+static const int SUB_N     = 64;
+static const int BUCKET_N  = 16; // 64 / 4
+
 volatile float g_rawDiff = 0.0f;
+volatile float g_bucketEnergy[BUCKET_N] = {0};
 volatile uint32_t g_csiPackets = 0;
 volatile bool g_csiReady = false;
 volatile int g_rssi = -80;
 
-static float g_baseMag[64];
+static float g_baseMag[SUB_N];
 static bool  g_baseInit = false;
 static uint32_t g_calibFrames = 0;
-static float g_subDiff[64];
+static float g_subDiff[SUB_N];
 
-// 平滑后显示值
+// 显示侧平滑
 static float g_dispScore = 0.0f;
 static float g_dispRssi  = -75.0f;
-static float g_targetX   = 0.0f; // -1..1 示意横坐标
-static float g_targetY   = 0.0f; // -1..1 示意纵坐标
+
+// ================= 多点回波结构 =================
+struct EchoPoint {
+  bool  active;
+  float x;       // 归一化 -1..1
+  float y;       // 归一化 -1..1
+  float energy;  // 强度
+  uint32_t bornMs;
+};
+
+static EchoPoint g_points[MAX_POINTS];
+
+// 16 个桶在长方形内的候选槽位（交错网格，避免全挤在中心）
+static const float kSlotX[BUCKET_N] = {
+  -0.75f, -0.25f,  0.25f,  0.75f,
+  -0.60f, -0.10f,  0.40f,  0.85f,
+  -0.85f, -0.35f,  0.15f,  0.65f,
+  -0.50f,  0.00f,  0.50f, -0.15f
+};
 
 // ================= CSI 回调 =================
 void csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
   if (!info || !info->buf || info->len < 8) return;
 
   int n = info->len / 2;
-  if (n > 64) n = 64;
+  if (n > SUB_N) n = SUB_N;
 
   int rssiNow = info->rx_ctrl.rssi;
   float sumDiff = 0.0f;
+  float bucketAcc[BUCKET_N] = {0};
+  int   bucketCnt[BUCKET_N] = {0};
 
   portENTER_CRITICAL(&csiMux);
   g_rssi = rssiNow;
@@ -113,6 +143,12 @@ void csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
       g_subDiff[i] = d;
       sumDiff += d;
 
+      int b = (i * BUCKET_N) / SUB_N;
+      if (b >= BUCKET_N) b = BUCKET_N - 1;
+      bucketAcc[b] += d;
+      bucketCnt[b]++;
+
+      // 慢速跟踪基线
       if (d < 10.0f) {
         g_baseMag[i] = g_baseMag[i] * 0.985f + mag * 0.015f;
       }
@@ -121,10 +157,17 @@ void csi_rx_cb(void *ctx, wifi_csi_info_t *info) {
     if (g_calibFrames < 100) {
       g_calibFrames++;
       sumDiff = 0.0f;
+      for (int b = 0; b < BUCKET_N; b++) bucketAcc[b] = 0;
     }
 
     float avgDiff = sumDiff / (float)n;
     g_rawDiff = g_rawDiff * 0.78f + avgDiff * 0.22f;
+
+    for (int b = 0; b < BUCKET_N; b++) {
+      float v = (bucketCnt[b] > 0) ? (bucketAcc[b] / bucketCnt[b]) : 0.0f;
+      g_bucketEnergy[b] = g_bucketEnergy[b] * 0.72f + v * 0.28f;
+    }
+
     g_csiPackets++;
     g_csiReady = true;
   }
@@ -151,60 +194,103 @@ void sendTriggerPacket() {
   udp.endPacket();
 }
 
-// ================= 估算示意位置 =================
-void updateEstimate() {
-  float score, sub[64];
+// ================= 更新多点回波 =================
+void updatePoints() {
+  float score;
   int rssi;
   bool ready;
-  uint32_t pkts;
+  float bucket[BUCKET_N];
 
   portENTER_CRITICAL(&csiMux);
   score = g_rawDiff;
   rssi = g_rssi;
   ready = g_csiReady;
-  pkts = g_csiPackets;
-  for (int i = 0; i < 64; i++) sub[i] = g_subDiff[i];
+  for (int b = 0; b < BUCKET_N; b++) bucket[b] = g_bucketEnergy[b];
   portEXIT_CRITICAL(&csiMux);
 
   g_dispScore = g_dispScore * 0.7f + score * 0.3f;
   g_dispRssi  = g_dispRssi * 0.8f + (float)rssi * 0.2f;
 
+  uint32_t now = millis();
+
   if (!ready || g_dispScore < SCORE_TRIGGER) {
-    // 无人/未触发，回到中心附近淡出
-    g_targetX *= 0.92f;
-    g_targetY *= 0.92f;
     return;
   }
 
-  // 用子载波能量质心做“示意横坐标”
-  float sumW = 0.0f, sumIX = 0.0f;
-  for (int i = 0; i < 64; i++) {
-    float w = sub[i];
-    if (w < 1.0f) continue;
-    sumW += w;
-    sumIX += w * ((float)i - 31.5f) / 31.5f;
-  }
-  float cx = (sumW > 1.0f) ? (sumIX / sumW) : 0.0f;
-
-  // 用 RSSI 粗估“近/远”做纵坐标：越近越靠下
-  // 这只是粗略示意，不是真实距离
+  // RSSI 粗估纵向近/远：越近越靠下（y=+1），越远越靠上（y=-1）
   float near = constrain((g_dispRssi + 85.0f) / 40.0f, 0.0f, 1.0f);
-  float cy = near * 2.0f - 1.0f; // -1 远 ... +1 近
+  float baseY = near * 2.0f - 1.0f;
 
-  g_targetX = g_targetX * 0.75f + constrain(cx, -0.9f, 0.9f) * 0.25f;
-  g_targetY = g_targetY * 0.75f + constrain(cy, -0.9f, 0.9f) * 0.25f;
+  for (int b = 0; b < BUCKET_N; b++) {
+    if (bucket[b] < BUCKET_TRIGGER) continue;
+
+    // 行错位：不同桶略微分布在不同纵向位置
+    int row = b % 4;
+    float rowOffset = ((float)row - 1.5f) * 0.35f;
+    float y = constrain(baseY + rowOffset, -0.88f, 0.88f);
+
+    // 横向用候选槽位 + 桶能量轻微扰动
+    float jitter = (bucket[b] / 20.0f) * 0.15f;
+    float x = constrain(kSlotX[b] + sinf((float)now * 0.004f + b) * jitter,
+                        -0.88f, 0.88f);
+
+    // 找同槽位已有活跃点则更新，否则找空位/最老的点
+    int idx = -1;
+    for (int i = 0; i < MAX_POINTS; i++) {
+      if (g_points[i].active &&
+          fabsf(g_points[i].x - kSlotX[b]) < 0.25f &&
+          fabsf(g_points[i].y - y) < 0.35f) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      for (int i = 0; i < MAX_POINTS; i++) {
+        if (!g_points[i].active) { idx = i; break; }
+      }
+    }
+    if (idx < 0) {
+      uint32_t oldest = now;
+      for (int i = 0; i < MAX_POINTS; i++) {
+        if (g_points[i].bornMs < oldest) {
+          oldest = g_points[i].bornMs;
+          idx = i;
+        }
+      }
+    }
+
+    if (idx >= 0) {
+      g_points[idx].active = true;
+      g_points[idx].x = x;
+      g_points[idx].y = y;
+      g_points[idx].energy = bucket[b];
+      g_points[idx].bornMs = now;
+    }
+  }
+
+  // 清理过期点
+  for (int i = 0; i < MAX_POINTS; i++) {
+    if (g_points[i].active && now - g_points[i].bornMs > POINT_TTL_MS) {
+      g_points[i].active = false;
+    }
+  }
 }
 
-// ================= 画胖竖长方形 =================
-void drawBox() {
+// ================= 绘制 =================
+static void getBox(int &boxX, int &boxY, int &boxW, int &boxH) {
   int w = tft.width();
   int h = tft.height();
+  boxW = (int)(w * BOX_W_RATIO);
+  boxH = (int)(h * BOX_H_RATIO);
+  boxX = (w - boxW) / 2;
+  boxY = (h - boxH) / 2 + 6;
+}
 
-  int boxW = (int)(w * BOX_W_RATIO);
-  int boxH = (int)(h * BOX_H_RATIO);
-
-  int boxX = (w - boxW) / 2;
-  int boxY = (h - boxH) / 2 + 6;
+void drawFrame() {
+  int boxX, boxY, boxW, boxH;
+  getBox(boxX, boxY, boxW, boxH);
+  int w = tft.width();
+  int h = tft.height();
 
   tft.startWrite();
   tft.fillScreen(TFT_BLACK);
@@ -213,24 +299,15 @@ void drawBox() {
   tft.drawRect(boxX, boxY, boxW, boxH, TFT_CYAN);
   tft.drawRect(boxX + 1, boxY + 1, boxW - 2, boxH - 2, TFT_DARKGREEN);
 
-  // 内部横线：分 3 段 近/中/远
+  // FAR / MID / NEAR 分隔
   for (int i = 1; i < 3; i++) {
     int y = boxY + boxH * i / 3;
     tft.drawFastHLine(boxX + 2, y, boxW - 4, TFT_DARKGREEN);
   }
-
-  // 中间竖线
+  // 中竖线
   tft.drawFastVLine(boxX + boxW / 2, boxY + 2, boxH - 4, tft.color565(0, 45, 45));
 
-  // 子载波/热区柱状背景（底部小刻度）
-  int cols = 16;
-  int colW = max(2, (boxW - 8) / cols);
-  for (int i = 0; i < cols; i++) {
-    int x = boxX + 4 + i * colW;
-    tft.drawFastVLine(x, boxY + boxH - 22, 18, tft.color565(0, 35, 0));
-  }
-
-  // 区段文字
+  // 文字
   tft.setTextSize(1);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setCursor(boxX + 4, boxY + 4);
@@ -243,75 +320,90 @@ void drawBox() {
   // HUD
   tft.setCursor(4, 2);
   char buf[64];
-  snprintf(buf, sizeof(buf), "CSI BOX  score:%.1f  rssi:%d",
+  snprintf(buf, sizeof(buf), "CSI MULTI  score:%.1f  rssi:%d",
            g_dispScore, (int)g_dispRssi);
   tft.print(buf);
 
   tft.setCursor(4, h - 12);
   if (g_dispScore > SCORE_TRIGGER) {
     tft.setTextColor(TFT_RED, TFT_BLACK);
-    tft.print("MOTION: target area highlighted");
+    tft.print("MOTION: multi-echo active");
   } else {
     tft.setTextColor(TFT_GREEN, TFT_BLACK);
     tft.print("IDLE");
   }
-
   tft.endWrite();
 }
 
-// ================= 画位置光斑/热区 =================
-void drawTarget() {
-  int w = tft.width();
-  int h = tft.height();
+void drawPointsAndBars() {
+  int boxX, boxY, boxW, boxH;
+  getBox(boxX, boxY, boxW, boxH);
 
-  int boxW = (int)(w * BOX_W_RATIO);
-  int boxH = (int)(h * BOX_H_RATIO);
-  int boxX = (w - boxW) / 2;
-  int boxY = (h - boxH) / 2 + 6;
-
-  // 重画框内背景简略恢复
-  drawBox();
-
-  if (g_dispScore <= SCORE_TRIGGER) return;
-
-  // 映射到框内
-  int px = boxX + boxW / 2 + (int)(g_targetX * (boxW / 2 - 10));
-  int py = boxY + boxH / 2 + (int)(g_targetY * (boxH / 2 - 14));
-
-  px = constrain(px, boxX + 6, boxX + boxW - 6);
-  py = constrain(py, boxY + 6, boxY + boxH - 6);
-
-  float norm = constrain((g_dispScore - SCORE_TRIGGER) / 18.0f, 0.0f, 1.0f);
-  int blobR = 4 + (int)(norm * 10.0f);
-
+  // 只清空框内部，避免整屏闪烁
   tft.startWrite();
-  // 外圈光晕
-  tft.drawCircle(px, py, blobR + 6, tft.color565(120, 30, 0));
-  tft.drawCircle(px, py, blobR + 3, TFT_ORANGE);
-  tft.fillCircle(px, py, blobR, TFT_RED);
-  tft.fillCircle(px, py, max(2, blobR / 2), TFT_YELLOW);
+  tft.fillRect(boxX + 2, boxY + 2, boxW - 4, boxH - 4, TFT_BLACK);
 
-  // 横纵参考线
-  tft.drawFastHLine(boxX + 2, py, boxW - 4, tft.color565(0, 90, 0));
-  tft.drawFastVLine(px, boxY + 2, boxH - 4, tft.color565(0, 90, 0));
+  // 补回框内分隔线/中竖线
+  for (int i = 1; i < 3; i++) {
+    int y = boxY + boxH * i / 3;
+    tft.drawFastHLine(boxX + 2, y, boxW - 4, TFT_DARKGREEN);
+  }
+  tft.drawFastVLine(boxX + boxW / 2, boxY + 2, boxH - 4, tft.color565(0, 45, 45));
 
-  // 底部子载波强度条
-  float sub[64];
+  // 补回 FAR/MID/NEAR
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setCursor(boxX + 4, boxY + 4);            tft.print("FAR");
+  tft.setCursor(boxX + 4, boxY + boxH / 2 - 4); tft.print("MID");
+  tft.setCursor(boxX + 4, boxY + boxH - 14);    tft.print("NEAR");
+
+  uint32_t now = millis();
+
+  // 画多个回波点
+  for (int i = 0; i < MAX_POINTS; i++) {
+    if (!g_points[i].active) continue;
+
+    uint32_t age = now - g_points[i].bornMs;
+    if (age > POINT_TTL_MS) continue;
+
+    float life = 1.0f - (float)age / (float)POINT_TTL_MS; // 1 -> 0
+    float eNorm = constrain(g_points[i].energy / 12.0f, 0.0f, 1.0f);
+    float strength = eNorm * (0.35f + 0.65f * life);
+
+    int px = boxX + boxW / 2 + (int)(g_points[i].x * (boxW / 2 - 10));
+    int py = boxY + boxH / 2 + (int)(g_points[i].y * (boxH / 2 - 14));
+    px = constrain(px, boxX + 6, boxX + boxW - 6);
+    py = constrain(py, boxY + 6, boxY + boxH - 20);
+
+    int r = 2 + (int)(strength * 5.0f);
+
+    // 十字参考
+    tft.drawFastHLine(boxX + 2, py, boxW - 4, tft.color565(0, 35, 20));
+    tft.drawFastVLine(px, boxY + 2, boxH - 22, tft.color565(0, 35, 20));
+
+    // 光晕 + 红心
+    tft.drawCircle(px, py, r + 3, tft.color565(110, 25, 0));
+    tft.drawCircle(px, py, r + 1, TFT_ORANGE);
+    tft.fillCircle(px, py, r, TFT_RED);
+    tft.fillCircle(px, py, max(1, r / 2), TFT_YELLOW);
+  }
+
+  // 底部 16 桶能量柱
+  float bucket[BUCKET_N];
   portENTER_CRITICAL(&csiMux);
-  for (int i = 0; i < 64; i++) sub[i] = g_subDiff[i];
+  for (int b = 0; b < BUCKET_N; b++) bucket[b] = g_bucketEnergy[b];
   portEXIT_CRITICAL(&csiMux);
 
-  int cols = 16;
-  int colW = max(2, (boxW - 8) / cols);
-  for (int c = 0; c < cols; c++) {
-    float maxV = 0.0f;
-    for (int k = 0; k < 4; k++) {
-      int idx = c * 4 + k;
-      if (idx < 64 && sub[idx] > maxV) maxV = sub[idx];
-    }
-    int bh = (int)(constrain(maxV / 20.0f, 0.0f, 1.0f) * 18.0f);
-    int x = boxX + 4 + c * colW;
-    tft.fillRect(x, boxY + boxH - 4 - bh, max(1, colW - 1), bh, TFT_GREEN);
+  int barAreaW = boxW - 8;
+  int colW = max(2, barAreaW / BUCKET_N);
+  int baseY = boxY + boxH - 4;
+
+  for (int b = 0; b < BUCKET_N; b++) {
+    float v = constrain(bucket[b] / 12.0f, 0.0f, 1.0f);
+    int bh = (int)(v * 16.0f);
+    int x = boxX + 4 + b * colW;
+    uint16_t col = (bucket[b] > BUCKET_TRIGGER) ? TFT_GREEN : tft.color565(0, 45, 0);
+    tft.fillRect(x, baseY - bh, max(1, colW - 1), bh, col);
   }
 
   tft.endWrite();
@@ -328,6 +420,8 @@ void setup() {
   tft.init();
   tft.setRotation(0);
   tft.fillScreen(TFT_BLACK);
+
+  for (int i = 0; i < MAX_POINTS; i++) g_points[i].active = false;
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -360,7 +454,7 @@ void setup() {
   esp_wifi_set_csi_rx_cb(csi_rx_cb, nullptr);
   esp_wifi_set_csi(true);
 
-  drawBox();
+  drawFrame();
 }
 
 void loop() {
@@ -373,17 +467,20 @@ void loop() {
     sendTriggerPacket();
   }
 
-  updateEstimate();
+  updatePoints();
 
   if (millis() - lastDraw > 150) {
     lastDraw = millis();
-    drawTarget();
+    drawPointsAndBars();
   }
 
   if (millis() - lastLog > 1000) {
     lastLog = millis();
-    Serial.printf("[CSI] score=%.2f rssi=%.0f x=%.2f y=%.2f pkts=%lu\n",
-                  g_dispScore, g_dispRssi, g_targetX, g_targetY,
+    int activeCnt = 0;
+    for (int i = 0; i < MAX_POINTS; i++) if (g_points[i].active) activeCnt++;
+
+    Serial.printf("[CSI-MULTI] score=%.2f rssi=%.0f activePts=%d pkts=%lu\n",
+                  g_dispScore, g_dispRssi, activeCnt,
                   (unsigned long)g_csiPackets);
   }
 
