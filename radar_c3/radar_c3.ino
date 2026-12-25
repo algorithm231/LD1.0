@@ -15,14 +15,14 @@
 #define PIN_BLK 3
 
 // 运动阈值
-#define MOTION_TRIGGER   5.0f
+#define MOTION_TRIGGER   4.2f
 #define BUCKET_TRIGGER   1.8f
 // 呼吸阈值（相对幅度 * 1000），按现场可调
 #define BREATH_TRIGGER   1.2f
 // 静止判定前，运动停止后的保持时间
 #define HOLD_MS          3000
 // 胖竖长方形比例
-#define BOX_W_RATIO      0.48f
+#define BOX_W_RATIO      0.57f
 #define BOX_H_RATIO      0.72f
 // 最多同时显示的运动点
 #define MAX_POINTS       16
