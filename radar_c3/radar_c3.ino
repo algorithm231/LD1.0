@@ -6,7 +6,7 @@
 #include "esp_wifi.h"
 #include <math.h>
 
-// ================ 1. 硬件引脚配置（你的截图原样保留） ================
+// ================ 1. 硬件引脚配置 ================
 #define PIN_SCL   4
 #define PIN_SDA   6
 #define PIN_RES   5
@@ -14,17 +14,16 @@
 #define PIN_CS    10
 #define PIN_BLK   3
 
-// ================ 2. Wi-Fi 配置（必须是 2.4GHz） ================
+// ================ 2. Wi-Fi 配置 ================
 const char* WIFI_SSID = "602";
 const char* WIFI_PASS = "13870961620";
 
 // ================ 3. 屏幕初始化 ================
-// ST7789 240x240，按你给的引脚初始化
 Adafruit_ST7789 tft = Adafruit_ST7789(PIN_CS, PIN_DC, PIN_SDA, PIN_SCL, PIN_RES);
 
 static const int SCR_W = 240;
 static const int SCR_H = 240;
-static const int N_SC = 64;          // HT20 常用 64 子载波
+static const int N_SC = 64;
 
 // ================ 4. 颜色定义 (RGB565) ================
 #define COL_BG      0x0000
@@ -38,33 +37,48 @@ static const int N_SC = 64;          // HT20 常用 64 子载波
 #define COL_WHITE   0xFFFF
 #define COL_GRAY    0x4208
 
-// ================ 5. CSI 共享缓冲 ================
+// ================ 5. 类型定义（提前定义，避免 Arduino 自动原型问题） ================
+struct P3 { float x, y, z; };
+struct P2 { int x, y; };
+
 struct CsiFrame {
-  int8_t  buf[128];   // 最多 64 对 I/Q
+  int8_t  buf[128];
   uint16_t len;
   int8_t   rssi;
 };
 
+// ================ 6. CSI 共享缓冲 ================
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile CsiFrame gRaw;
 static volatile bool gNewCsi = false;
 static volatile uint32_t gFrameCount = 0;
 
-// ================ 6. 感知状态 ================
-static float baseAmp[N_SC];         // 校准基线
-static float emaAmp[N_SC];          // 滑动均值
-static float scActivity[N_SC];      // 每个子载波活跃度（驱动地面网格）
-static float quietDiff = 0.0f;      // 安静基线差异
-static float motionScore = 0.0f;    // 0~100
+// ================ 7. 感知状态 ================
+static float baseAmp[N_SC];
+static float emaAmp[N_SC];
+static float scActivity[N_SC];
+static float quietDiff = 0.0f;
+static float motionScore = 0.0f;
 static bool  isMoving = false;
 static uint32_t lockHoldMs = 0;
-static int   calibrateRemain = 10;  // 10 秒校准
+static int   calibrateRemain = 10;
 
-// 动画相位
 static float animPhase = 0.0f;
 static float radarAngle = 0.0f;
 
-// ================ 7. CSI 回调 ================
+// ================ 8. 安全的 volatile 结构体拷贝 ================
+static void copyCsiFrame(CsiFrame &dst, const volatile CsiFrame &src) {
+  // 逐个字段拷贝，避免 volatile 默认拷贝构造函数的限制
+  uint16_t n = src.len;
+  if (n > sizeof(dst.buf)) n = sizeof(dst.buf);
+  for (uint16_t i = 0; i < n; i++) {
+    dst.buf[i] = src.buf[i];
+  }
+  dst.len = n;
+  dst.rssi = src.rssi;
+}
+
+// ================ 9. CSI 回调 ================
 static void csiRxCb(void *ctx, wifi_csi_info_t *info) {
   if (!info || !info->buf || info->len < 4) return;
 
@@ -92,7 +106,7 @@ static void startCsi() {
   esp_wifi_set_csi(true);
 }
 
-// ================ 8. 处理一帧 CSI ================
+// ================ 10. 处理一帧 CSI ================
 static void processCsi(const CsiFrame &f, bool calibrating) {
   int pairs = f.len / 2;
   if (pairs < 8) return;
@@ -102,7 +116,6 @@ static void processCsi(const CsiFrame &f, bool calibrating) {
   int valid = min(pairs, N_SC);
 
   for (int i = 0; i < valid; i++) {
-    // ESP-CSI 交替 I/Q：注意不同 core 可能顺序相反，用平方和无影响
     int8_t a = f.buf[2 * i];
     int8_t b = f.buf[2 * i + 1];
     amp[i] = sqrtf((float)a * a + (float)b * b);
@@ -123,11 +136,7 @@ static void processCsi(const CsiFrame &f, bool calibrating) {
     } else {
       float d = fabsf(norm - emaAmp[i]);
       diffSum += d;
-
-      // 慢速 EMA，保留人体扰动
       emaAmp[i] = emaAmp[i] * 0.94f + norm * 0.06f;
-
-      // 子载波相对基线活跃度，驱动地面格子
       float act = fabsf(norm - baseAmp[i]);
       scActivity[i] = scActivity[i] * 0.75f + act * 0.25f;
     }
@@ -136,34 +145,25 @@ static void processCsi(const CsiFrame &f, bool calibrating) {
   if (calibrating) return;
 
   float rawDiff = diffSum / N_SC;
-
-  // 安静期动态更新噪声底
   if (rawDiff < 0.08f) {
     quietDiff = quietDiff * 0.98f + rawDiff * 0.02f;
   }
   quietDiff = constrain(quietDiff, 0.015f, 0.12f);
 
-  // 映射到 0~100
   float score = (rawDiff - quietDiff) * 220.0f;
   score = constrain(score, 0.0f, 100.0f);
-
-  // 平滑
   motionScore = motionScore * 0.75f + score * 0.25f;
 
   if (motionScore > 32.0f) {
     isMoving = true;
-    lockHoldMs = millis();   // 保持 TRACK LOCK 状态 3 秒
+    lockHoldMs = millis();
   } else if (millis() - lockHoldMs > 3000) {
     isMoving = false;
   }
 }
 
-// ================ 9. 3D 透视投影 ================
-struct P3 { float x, y, z; };
-struct P2 { int x, y; };
-
+// ================ 11. 3D 透视投影 ================
 static P2 project3D(float x, float y, float z) {
-  // 相机在 (0, 2.2, -3.0) 看向 (0, 0.8, 2.0)
   float camX = 0.0f, camY = 2.2f, camZ = -3.0f;
   float dx = x - camX;
   float dy = y - camY;
@@ -179,15 +179,13 @@ static P2 project3D(float x, float y, float z) {
   return p;
 }
 
-// ================ 10. 绘制全息地板网格 + 64 子载波瓷砖 ================
+// ================ 12. 绘制全息地板网格 ================
 static void drawHoloFloor() {
-  // 地面透视区域：x [-4,4], z [0,9]
-  // 先画 8x8 网格单元，每格对应 1 个子载波
   for (int iz = 0; iz < 8; iz++) {
     for (int ix = 0; ix < 8; ix++) {
       int sc = iz * 8 + ix;
       float act = scActivity[sc];
-      float lift = constrain(act * 1.8f, 0.0f, 0.9f); // 活跃度抬高方块
+      float lift = constrain(act * 1.8f, 0.0f, 0.9f);
 
       float x0 = -4.0f + ix * 1.0f;
       float x1 = x0 + 0.82f;
@@ -205,7 +203,6 @@ static void drawHoloFloor() {
       if (act > 0.22f) col = COL_YEL;
       if (act > 0.35f) col = COL_MAG;
 
-      // 填充中心小矩形 / 画轮廓
       if (act > 0.10f) {
         int cx = (a.x + b.x + c.x + d.x) / 4;
         int cy = (a.y + b.y + c.y + d.y) / 4;
@@ -220,12 +217,11 @@ static void drawHoloFloor() {
   }
 }
 
-// ================ 11. 绘制雷达扫描弧与全息骨架 ================
+// ================ 13. 绘制骨架与雷达 ================
 static void drawSkeletonAndRadar() {
   float centerX = 0.0f;
   float centerZ = 3.8f;
 
-  // 运动时骨架稍微左右移动，增加“锁定追踪”感
   if (isMoving) {
     centerX = sinf(animPhase * 1.7f) * 0.45f;
   }
@@ -236,12 +232,10 @@ static void drawSkeletonAndRadar() {
   uint16_t bodyCol = isMoving ? COL_MAG : COL_CYAN;
   uint16_t hiCol   = isMoving ? COL_RED : COL_DCYAN;
 
-  // 头部
   P2 head = project3D(centerX, 2.28f + bounce, centerZ);
   tft.drawCircle(head.x, head.y, 7, bodyCol);
   tft.drawCircle(head.x, head.y, 8, hiCol);
 
-  // 脊柱
   P2 neck   = project3D(centerX, 2.08f + bounce, centerZ);
   P2 chest  = project3D(centerX, 1.78f + bounce, centerZ);
   P2 pelvis = project3D(centerX, 1.28f + bounce, centerZ);
@@ -249,7 +243,6 @@ static void drawSkeletonAndRadar() {
   tft.drawLine(neck.x, neck.y, chest.x, chest.y, bodyCol);
   tft.drawLine(chest.x, chest.y, pelvis.x, pelvis.y, bodyCol);
 
-  // 肩膀与手臂
   float armSwing = isMoving ? stride : 0.0f;
   P2 lShoulder = project3D(centerX - 0.28f, 1.98f + bounce, centerZ);
   P2 rShoulder = project3D(centerX + 0.28f, 1.98f + bounce, centerZ);
@@ -265,7 +258,6 @@ static void drawSkeletonAndRadar() {
   tft.drawLine(rShoulder.x, rShoulder.y, rElbow.x, rElbow.y, bodyCol);
   tft.drawLine(rElbow.x, rElbow.y, rHand.x, rHand.y, bodyCol);
 
-  // 髋部与双腿
   P2 lHip  = project3D(centerX - 0.18f, 1.25f + bounce, centerZ);
   P2 rHip  = project3D(centerX + 0.18f, 1.25f + bounce, centerZ);
   P2 lKnee = project3D(centerX - 0.20f, 0.75f + bounce, centerZ + stride);
@@ -280,7 +272,6 @@ static void drawSkeletonAndRadar() {
   tft.drawLine(rHip.x, rHip.y, rKnee.x, rKnee.y, bodyCol);
   tft.drawLine(rKnee.x, rKnee.y, rFoot.x, rFoot.y, bodyCol);
 
-  // 底部扫描弧
   int baseY = 228;
   for (int r = 22; r <= 86; r += 16) {
     int x = 120 + (int)(cosf(radarAngle) * r);
@@ -290,7 +281,7 @@ static void drawSkeletonAndRadar() {
   }
 }
 
-// ================ 12. HUD 顶部状态栏 ================
+// ================ 14. HUD 状态栏 ================
 static void drawHud() {
   tft.fillRect(0, 0, SCR_W, 32, COL_BG);
   tft.setTextSize(2);
@@ -316,7 +307,6 @@ static void drawHud() {
   tft.print(val);
   tft.print("%");
 
-  // 运动分数条
   int barW = (int)(motionScore * 2.2f);
   barW = constrain(barW, 0, SCR_W - 16);
   tft.fillRect(8, 24, SCR_W - 16, 5, COL_GRAY);
@@ -324,20 +314,17 @@ static void drawHud() {
   tft.fillRect(8, 24, barW, 5, barCol);
 }
 
-// ================ 13. setup ================
+// ================ 15. setup ================
 void setup() {
   Serial.begin(115200);
 
-  // 背光
   pinMode(PIN_BLK, OUTPUT);
   digitalWrite(PIN_BLK, HIGH);
 
-  // 初始化屏幕
   tft.init(240, 240, SPI_MODE0);
   tft.setRotation(0);
   tft.fillScreen(COL_BG);
 
-  // 启动画面
   tft.setTextColor(COL_CYAN, COL_BG);
   tft.setTextSize(2);
   tft.setCursor(24, 92);
@@ -347,7 +334,6 @@ void setup() {
   tft.setCursor(36, 124);
   tft.println("ESP32-C3 + CSI + ST7789");
 
-  // 连接 Wi-Fi（CSI 必须工作在 STA 关联状态）
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   tft.setCursor(36, 144);
@@ -359,7 +345,6 @@ void setup() {
   tft.print("CSI Starting...");
   delay(600);
 
-  // 初始化基线数组
   for (int i = 0; i < N_SC; i++) {
     baseAmp[i] = 1.0f;
     emaAmp[i] = 1.0f;
@@ -370,15 +355,14 @@ void setup() {
   tft.fillScreen(COL_BG);
 }
 
-// ================ 14. loop ================
+// ================ 16. loop ================
 void loop() {
   uint32_t now = millis();
 
-  // 处理新 CSI
   if (gNewCsi) {
     CsiFrame f;
     portENTER_CRITICAL(&mux);
-    f = (CsiFrame)gRaw;
+    copyCsiFrame(f, gRaw);
     gNewCsi = false;
     portEXIT_CRITICAL(&mux);
 
@@ -386,7 +370,6 @@ void loop() {
     processCsi(f, calibrating);
   }
 
-  // 校准倒计时（10 秒）
   static uint32_t lastSec = 0;
   if (calibrateRemain > 0 && now - lastSec >= 1000) {
     lastSec = now;
@@ -394,17 +377,14 @@ void loop() {
     drawHud();
   }
 
-  // 动效更新
   float speed = isMoving ? 0.16f : 0.03f;
   animPhase += speed;
   radarAngle += 0.07f;
   if (radarAngle > TWO_PI) radarAngle -= TWO_PI;
 
-  // 逐帧刷新
   tft.fillRect(0, 32, SCR_W, SCR_H - 32, COL_BG);
 
   if (calibrateRemain > 0) {
-    // 校准中显示等待环
     tft.drawCircle(120, 128, 46, COL_DCYAN);
     tft.drawCircle(120, 128, 30 + (int)(sinf(animPhase) * 4), COL_CYAN);
     tft.setTextColor(COL_YEL, COL_BG);
@@ -417,7 +397,5 @@ void loop() {
   }
 
   drawHud();
-
-  // 控制刷新率约 18~20 FPS，避免 C3 内存/SPI 过载
   delay(45);
 }
