@@ -26,7 +26,7 @@ jobs:
 
       - name: Install ESP32 core and libraries
         run: |
-          # 固定 2.0.17，保证 CSI API 与当前代码兼容
+          # 固定 2.0.17 以保证 CSI 接口稳定
           arduino-cli core install esp32:esp32@2.0.17
           arduino-cli lib install "Adafruit GFX Library"
           arduino-cli lib install "Adafruit ST7735 and ST7789 Library"
